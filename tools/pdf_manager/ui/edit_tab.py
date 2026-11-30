@@ -1,21 +1,29 @@
 """
-Edit Tab — visual PDF editor.
+Edit Tab — visual PDF collage editor.
 
 Layout:
-  ┌──────────────────────────────────────────────────────┐
-  │  [Apri PDF]  pag ◀ 1/5 ▶  Zoom [▾]  [✂][✥][↕]  [↩] │  ← toolbar
-  ├──────────────────────────────────────────────────────┤
-  │                                                      │
-  │               EditorCanvas  (scrollable)             │
-  │                                                      │
-  ├──────────────────────────────────────────────────────┤
-  │  status bar                          [Salva PDF]     │  ← bottom bar
-  └──────────────────────────────────────────────────────┘
+  ┌────────────────────────────────────────────────────────────┐
+  │  [Apri PDF]  pag ◀ 1/5 ▶  Zoom [▾]  [✎][✥][↕]  [↩]       │ ← toolbar
+  ├──────────────────────────────────────┬─────────────────────┤
+  │                                      │  🗂 Cassetto        │
+  │        EditorCanvas (scrollable)     │  ┌───────────────┐  │
+  │                                      │  │  Ritaglio 1   │  │
+  │                                      │  ├───────────────┤  │
+  │                                      │  │  Ritaglio 2   │  │
+  ├──────────────────────────────────────┴─────────────────────┤
+  │  status bar                              [Salva PDF]       │ ← bottom bar
+  └────────────────────────────────────────────────────────────┘
 
 Modes:
-  ✂  Snip   — rubber-band selection → draggable snippet
-  ✥  Sposta — drag existing snippets
-  ↕  Spazio — insert / remove horizontal white space
+  ✎  Ritaglia — draw freehand around an area; it goes into the drawer
+  ✥  Sposta   — drag clippings already placed on the page
+  ↕  Spazio   — insert / remove horizontal white space
+
+The drawer is the point of the whole screen: a clipping belongs to the
+document, not to the page it came from, so you can cut on one page, turn to
+another, and drop it there. Clicking a clipping arms "place" mode; the next
+click on the page puts it down. Clippings stay in the drawer, so one piece
+can be reused as often as wanted.
 
 All heavy work (rendering, export) runs in background threads.
 """
@@ -30,7 +38,8 @@ import customtkinter as ctk
 
 from common.depmsg import pip_hint
 from .editor_canvas import EditorCanvas
-from .widgets       import SectionLabel, StatusBar, adaptive_wraplength
+from .clip_drawer   import ClipDrawer
+from .widgets       import StatusBar, adaptive_wraplength
 from core.pdf_editor_engine import PdfEditorEngine
 
 
@@ -49,6 +58,7 @@ class EditTab(ctk.CTkFrame):
         self._engine    = PdfEditorEngine()
         self._page_num  = 0
         self._pdf_path: Path | None = None
+        self._editor_mode = "lasso"
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -57,7 +67,7 @@ class EditTab(ctk.CTkFrame):
         self._build_canvas()
         self._build_bottom()
 
-        self._set_mode("snip")          # default mode
+        self._set_mode("lasso")         # default mode
         self._set_controls_state(False) # disabled until PDF opened
 
         # Keyboard shortcuts — bind_all is blocked by CTk, so call the
@@ -79,9 +89,9 @@ class EditTab(ctk.CTkFrame):
         # Legend on its own bottom strip: packed side="right" beside the
         # controls it used to overflow and get clipped on narrow windows.
         legend = (
-            "✂ Seleziona un'area  ·  "
-            "✥ Trascina i blocchi  ·  "
-            "↕ Trascina su/giù per aggiungere/rimuovere spazio"
+            "✎ Disegna a mano libera intorno a ciò che vuoi ritagliare  ·  "
+            "il pezzo finisce nel cassetto a destra  ·  "
+            "cliccalo e poi clicca sulla pagina per incollarlo"
         )
         legend_lbl = ctk.CTkLabel(bar, text=legend, text_color="#555",
                                   font=ctk.CTkFont(size=10),
@@ -133,7 +143,7 @@ class EditTab(ctk.CTkFrame):
         ctk.CTkLabel(bar, text="Strumento:",
                      font=ctk.CTkFont(size=11)).pack(side="left", padx=(8, 4))
 
-        self._btn_snip  = self._mode_btn(bar, "✂  Ritaglia",  "snip")
+        self._btn_snip  = self._mode_btn(bar, "✎  Ritaglia",  "lasso")
         self._btn_drag  = self._mode_btn(bar, "✥  Sposta",    "drag")
         self._btn_space = self._mode_btn(bar, "↕  Spazio",    "space")
 
@@ -161,15 +171,79 @@ class EditTab(ctk.CTkFrame):
     # ── Canvas area ────────────────────────────────────────────────────────
 
     def _build_canvas(self):
-        # Wrap EditorCanvas in a CTkFrame for consistent styling
-        wrapper = ctk.CTkFrame(self, corner_radius=8,
+        """Page on the left, drawer on the right.
+
+        The split is a PanedWindow rather than a fixed grid so the user can
+        decide how much room the drawer gets: a page of dense scans wants a
+        wide canvas, a collage of many pieces wants a wide drawer.
+        """
+        split = _tk.PanedWindow(self, orient="horizontal",
+                                sashwidth=6, bd=0,
+                                bg="#111", sashrelief="flat")
+        split.grid(row=1, column=0, sticky="nsew", pady=(0, 6))
+
+        wrapper = ctk.CTkFrame(split, corner_radius=8,
                                fg_color=("#111", "#111"))
-        wrapper.grid(row=1, column=0, sticky="nsew", pady=(0, 6))
         wrapper.grid_rowconfigure(0, weight=1)
         wrapper.grid_columnconfigure(0, weight=1)
 
-        self._editor = EditorCanvas(wrapper, on_change=self._on_canvas_change)
+        self._editor = EditorCanvas(wrapper,
+                                    on_change=self._on_canvas_change,
+                                    on_lasso=self._on_lasso,
+                                    on_place=self._on_place)
         self._editor.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+
+        self._drawer = ClipDrawer(split,
+                                  on_select=self._on_clip_selected,
+                                  on_delete=self._on_clip_deleted)
+
+        split.add(wrapper, stretch="always", minsize=320)
+        split.add(self._drawer, stretch="never", minsize=180, width=260)
+        self._split = split
+
+    # ── Drawer wiring ──────────────────────────────────────────────────────
+
+    def _on_lasso(self, points, cut: bool) -> None:
+        """The user closed an outline and chose Taglia or Copia."""
+        clip = self._engine.take_clip(self._page_num, points, cut=cut)
+        if clip is None:
+            self._status.err("Area troppo piccola — riprova disegnando più largo.")
+            return
+        if cut:
+            # Only a cut changes the page underneath.
+            self._editor.refresh()
+        self._drawer.refresh(self._engine.clips)
+        verb = "ritagliato" if cut else "copiato"
+        self._status.ok(f"{clip.label} {verb} — ora è nel cassetto a destra.")
+
+    def _on_clip_selected(self, clip) -> None:
+        self._set_mode("place")
+        self._status.info(
+            f"{clip.label} pronto — clicca sulla pagina dove vuoi metterlo.")
+
+    def _on_clip_deleted(self, clip) -> None:
+        self._engine.discard_clip(clip)
+        self._drawer.refresh(self._engine.clips)
+        # Copies already placed on pages are deliberately left alone: the
+        # drawer is a source of pieces, not a link to them.
+        if self._editor_mode == "place" and self._drawer.selected is None:
+            self._set_mode("lasso")
+        self._status.info(f"{clip.label} eliminato dal cassetto.")
+
+    def _on_place(self, x: int, y: int) -> None:
+        clip = self._drawer.selected
+        if clip is None:
+            self._status.err("Scegli prima un ritaglio dal cassetto.")
+            return
+        # Drop it centred on the click: aiming with the top-left corner of an
+        # irregular shape is guesswork.
+        self._engine.place_clip(clip, self._page_num,
+                                x - clip.w // 2, y - clip.h // 2)
+        self._editor.refresh()
+        self._on_canvas_change()
+        self._status.ok(
+            f"{clip.label} messo a pagina {self._page_num + 1}. "
+            "Usa ✥ Sposta per spostarlo, o clicca ancora per un'altra copia.")
 
     # ── Bottom bar ─────────────────────────────────────────────────────────
 
@@ -209,6 +283,10 @@ class EditTab(ctk.CTkFrame):
             n = self._engine.open(self._pdf_path)
             self._page_num = 0
             self.after(0, self._load_current_page)
+            # open() empties the drawer — the panel has to follow, or it would
+            # still offer pieces of the previous document.
+            self.after(0, lambda: self._drawer.refresh(self._engine.clips))
+            self.after(0, self._set_mode, "lasso")
             self.after(0, self._set_controls_state, True)
             self.after(0, self._status.ok,
                        f"Aperto: {self._pdf_path.name}  ({n} pagine)")
@@ -252,15 +330,21 @@ class EditTab(ctk.CTkFrame):
     # ── Mode ───────────────────────────────────────────────────────────────
 
     def _set_mode(self, mode: str):
+        self._editor_mode = mode
         self._editor.set_mode(mode)
-        for btn, m in [(self._btn_snip,  "snip"),
+        for btn, m in [(self._btn_snip,  "lasso"),
                        (self._btn_drag,  "drag"),
                        (self._btn_space, "space")]:
             btn.configure(
                 fg_color=_BTN_ACTIVE if m == mode else _BTN_INACTIVE)
+        # Leaving place mode means the armed clipping is no longer armed; the
+        # drawer must stop showing it as selected or the two disagree.
+        if mode != "place":
+            self._drawer.clear_selection()
         hints = {
-            "snip":  "✂  Disegna un rettangolo per ritagliare un blocco",
-            "drag":  "✥  Clicca e trascina un blocco per spostarlo",
+            "lasso": "✎  Tieni premuto e disegna intorno all'area da ritagliare",
+            "place": "📌  Clicca sulla pagina dove vuoi mettere il ritaglio",
+            "drag":  "✥  Clicca e trascina un ritaglio già messo per spostarlo",
             "space": "↕  Clicca e trascina verso il basso per aggiungere spazio, verso l'alto per rimuoverlo",
         }
         self._status.info(hints.get(mode, ""))

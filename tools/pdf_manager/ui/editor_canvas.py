@@ -1,13 +1,16 @@
 """
-EditorCanvas — interactive tkinter Canvas for visual PDF editing.
+EditorCanvas — interactive tkinter Canvas for visual PDF collage editing.
 
-Three interaction modes (set via .set_mode()):
+Four interaction modes (set via .set_mode()):
 
-  "snip"  — Click + drag to draw a rubber-band selection.
-             On release: the selected region is lifted off the page as a
-             movable Snippet (original area filled white).
+  "lasso" — Hold the button and draw around a region freehand, like a pencil.
+             On release the outline is closed and the caller is asked, through
+             on_lasso(points, cut), to lift it off the page into the drawer.
 
-  "drag"  — Click on any Snippet and drag it to a new position.
+  "place" — Click anywhere to drop the clipping currently selected in the
+             drawer, through on_place(x, y).
+
+  "drag"  — Click on a placed clipping and drag it to a new position.
 
   "space" — Click and drag vertically anywhere on the page.
              Dragging DOWN inserts white space at that Y position
@@ -16,14 +19,20 @@ Three interaction modes (set via .set_mode()):
 
 The canvas displays:
   • The page background (base + erases + space shifts) as a PhotoImage.
-  • Each Snippet as a separate PhotoImage overlay (so moving them is fast).
-  • Mode-specific overlays: rubber-band rect, space guide line + arrow.
+  • Each placed clipping as a separate PhotoImage overlay (so moving them is
+    fast). They are RGBA, so the transparent parts of a freehand cut show
+    whatever is underneath.
+  • Mode-specific overlays: the lasso outline, space guide line + arrow.
 
 Coordinate systems:
   • "canvas coords"  — screen pixels inside the tk.Canvas widget (affected
                        by scroll offset).
   • "page coords"    — pixels in the rendered page image (DPI 150).
   Conversion: page_x = canvas_x / zoom,  canvas_x = page_x * zoom
+
+This widget owns no editing state: the drawer lives on the engine, because a
+clipping taken from one page must be placeable on any other. The canvas only
+reports what the user drew and where they clicked.
 """
 
 from __future__ import annotations
@@ -38,10 +47,10 @@ from core.pdf_editor_engine import PageState, Snippet
 
 # ── Colours ────────────────────────────────────────────────────────────────────
 
-_CLR_RB     = "#0078d4"   # rubber-band / snippet border
+_CLR_RB     = "#0078d4"   # lasso outline / clipping border
 _CLR_SPACE  = "#e74c3c"   # space-insert guide
 _CLR_BG     = "#404040"   # canvas background (outside page)
-_CLR_SHADOW = "#00000055" # snippet drop-shadow (unused for simplicity)
+_CLR_PLACE  = "#2e9e5b"   # place-mode crosshair hint
 
 
 class EditorCanvas(tk.Frame):
@@ -49,19 +58,29 @@ class EditorCanvas(tk.Frame):
     Scrollable editing surface.
 
     Usage:
-        canvas = EditorCanvas(parent, on_change=callback)
+        canvas = EditorCanvas(parent, on_change=cb,
+                              on_lasso=cb2, on_place=cb3)
         canvas.load_state(page_state, zoom=1.0)
-        canvas.set_mode("snip")   # or "drag" / "space"
+        canvas.set_mode("lasso")   # or "place" / "drag" / "space"
     """
+
+    #: Freehand points closer than this (canvas px) are dropped — a mouse
+    #: emits far more motion events than the outline needs, and every extra
+    #: point costs time in the polygon fill later.
+    _MIN_STEP = 3
 
     def __init__(self, parent,
                  on_change: Callable | None = None,
+                 on_lasso:  Callable | None = None,
+                 on_place:  Callable | None = None,
                  **kw):
         kw.setdefault("bg", _CLR_BG)
         super().__init__(parent, **kw)
         self._on_change = on_change or (lambda: None)
+        self._on_lasso  = on_lasso  or (lambda points, cut: None)
+        self._on_place  = on_place  or (lambda x, y: None)
 
-        self._mode:  str         = "snip"
+        self._mode:  str         = "lasso"
         self._zoom:  float       = 1.0
         self._state: PageState | None = None
 
@@ -69,18 +88,21 @@ class EditorCanvas(tk.Frame):
         self._page_item:  int | None    = None
         self._page_photo: ImageTk.PhotoImage | None = None
 
-        # Snippet canvas items: list of [item_id, border_id, PhotoImage, Snippet]
+        # Clipping canvas items: list of [item_id, border_id, PhotoImage, Snippet]
         self._snip_items: list[list] = []
 
         # Interaction state
         self._press_cx    = 0   # canvas coords at mouse press
         self._press_cy    = 0
-        self._rb_item:    int | None = None   # rubber-band rect
         self._drag_info:  tuple | None = None
         self._space_items: list[int] = []
 
-        # Pending snip: set after rubber-band, cleared after choice
-        self._pending_sel: tuple[int,int,int,int] | None = None  # page coords
+        # Freehand lasso: page-coordinate points plus the line drawn on screen
+        self._lasso_pts:  list[tuple[int, int]] = []
+        self._lasso_item: int | None = None
+
+        # Pending outline: set after drawing, cleared after the choice
+        self._pending_pts: list[tuple[int, int]] | None = None
         self._choice_win:  int | None = None   # canvas window item id
 
         self._build()
@@ -114,11 +136,18 @@ class EditorCanvas(tk.Frame):
     # ── Public API ─────────────────────────────────────────────────────────
 
     def set_mode(self, mode: str) -> None:
-        """Switch between 'snip', 'drag', 'space'."""
+        """Switch between 'lasso', 'place', 'drag', 'space'."""
+        self._cancel_choice()
         self._mode = mode
-        cursors = {"snip": "crosshair", "drag": "fleur",
-                   "space": "sb_v_double_arrow"}
-        self._cv.configure(cursor=cursors.get(mode, "crosshair"))
+        cursors = {"lasso": "pencil", "place": "dotbox",
+                   "drag": "fleur", "space": "sb_v_double_arrow"}
+        try:
+            self._cv.configure(cursor=cursors.get(mode, "crosshair"))
+        except tk.TclError:
+            # "pencil" and "dotbox" are X11 cursor names; Windows Tk falls
+            # back silently for most, but not for every build. A cursor is
+            # cosmetic — never let it stop the mode from changing.
+            self._cv.configure(cursor="crosshair")
 
     def load_state(self, state: PageState, zoom: float | None = None) -> None:
         """Display a new PageState (call after open or page change)."""
@@ -243,11 +272,15 @@ class EditorCanvas(tk.Frame):
         self._press_cy = event.y
         px, py = self._c2p(event.x, event.y)
 
-        if self._mode == "snip":
+        if self._mode == "lasso":
+            self._lasso_pts  = [(px, py)]
             acx, acy = self._cx(event.x), self._cy(event.y)
-            self._rb_item = self._cv.create_rectangle(
+            self._lasso_item = self._cv.create_line(
                 acx, acy, acx, acy,
-                outline=_CLR_RB, width=2, dash=(4, 4), tags="rb")
+                fill=_CLR_RB, width=2, tags="lasso")
+
+        elif self._mode == "place":
+            self._on_place(px, py)
 
         elif self._mode == "drag":
             row, snip = self._snip_at(px, py)
@@ -269,13 +302,23 @@ class EditorCanvas(tk.Frame):
     # ── Mouse: DRAG ────────────────────────────────────────────────────────
 
     def _on_drag_(self, event):
-        acx = self._cx(event.x)
-        acy = self._cy(event.y)
-        p_cx = self._cx(self._press_cx)
+        acy  = self._cy(event.y)
         p_cy = self._cy(self._press_cy)
 
-        if self._mode == "snip" and self._rb_item:
-            self._cv.coords(self._rb_item, p_cx, p_cy, acx, acy)
+        if self._mode == "lasso" and self._lasso_item is not None:
+            px, py = self._c2p(event.x, event.y)
+            lx, ly = self._lasso_pts[-1]
+            # Thin the stream of motion events: the outline does not get any
+            # better from points a pixel apart, and every one of them is work
+            # for the polygon fill.
+            if abs(px - lx) * self._zoom < self._MIN_STEP \
+                    and abs(py - ly) * self._zoom < self._MIN_STEP:
+                return
+            self._lasso_pts.append((px, py))
+            self._cv.coords(
+                self._lasso_item,
+                *[c for x, y in self._lasso_pts
+                  for c in (x * self._zoom, y * self._zoom)])
 
         elif self._mode == "drag" and self._drag_info:
             _, _, row, snip, off_px, off_py = self._drag_info
@@ -312,36 +355,26 @@ class EditorCanvas(tk.Frame):
     # ── Mouse: RELEASE ─────────────────────────────────────────────────────
 
     def _on_release(self, event):
-        px, py   = self._c2p(event.x, event.y)
         ppx, ppy = self._c2p(self._press_cx, self._press_cy)
 
-        # ── Snip ──────────────────────────────────────────────────────────
-        if self._mode == "snip" and self._rb_item:
-            x0, x1 = sorted((ppx, px))
-            y0, y1 = sorted((ppy, py))
-            if x1 - x0 < 4 or y1 - y0 < 4:
-                # Too small — cancel
-                self._cv.delete(self._rb_item)
-                self._rb_item = None
-            else:
-                # Clamp to the page: the canvas is larger than the page at
-                # low zoom, and a rubber band dragged into the grey margin
-                # made PIL's crop() pad the overhang with BLACK, which then
-                # got painted over real content and saved into the PDF.
-                if self._state is None:
-                    self._cv.delete(self._rb_item)
-                    self._rb_item = None
-                    return
-                pw, ph = self._state.size
-                x0, x1 = max(0, min(x0, pw)), max(0, min(x1, pw))
-                y0, y1 = max(0, min(y0, ph)), max(0, min(y1, ph))
-                if x1 - x0 < 4 or y1 - y0 < 4:
-                    self._cv.delete(self._rb_item)
-                    self._rb_item = None
-                    return
-                # Keep the rubber-band visible and show choice panel
-                self._pending_sel = (x0, y0, x1, y1)
-                self._show_choice_panel(event.x, event.y)
+        # ── Lasso ─────────────────────────────────────────────────────────
+        if self._mode == "lasso" and self._lasso_item is not None:
+            pts = self._lasso_pts
+            # An outline needs three corners and some actual area; a stray
+            # click produces neither.
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if len(pts) < 3 or (max(xs) - min(xs)) < 4 or (max(ys) - min(ys)) < 4:
+                self._clear_lasso()
+                return
+            # Close the outline on screen so the user sees the shape that will
+            # actually be cut, rather than an open scribble.
+            self._cv.coords(
+                self._lasso_item,
+                *[c for x, y in pts + [pts[0]]
+                  for c in (x * self._zoom, y * self._zoom)])
+            self._pending_pts = list(pts)
+            self._show_choice_panel()
 
         # ── Drag ──────────────────────────────────────────────────────────
         elif self._mode == "drag" and self._drag_info:
@@ -361,44 +394,41 @@ class EditorCanvas(tk.Frame):
 
     # ── Choice panel (Ritaglia / Copia) ────────────────────────────────────
 
-    def _show_choice_panel(self, mouse_x: int, mouse_y: int) -> None:
-        """Show a floating panel near the selection asking Ritaglia or Copia."""
-        if not self._pending_sel:
+    def _show_choice_panel(self) -> None:
+        """Ask whether the outline should be cut out or merely copied.
+
+        Both answers file the piece in the drawer; they differ only in what
+        happens to the page it came from.
+        """
+        if not self._pending_pts:
             return
 
         frame = tk.Frame(self._cv, bg="#1e1e1e", relief="solid", bd=1)
 
-        # ── Ritaglia button ───────────────────────────────────────────────
         tk.Button(
             frame,
-            text="✂  Ritaglia",
-            command=self._do_cut,
+            text="✂  Taglia",
+            command=lambda: self._finish(cut=True),
             bg="#1f5a8a", fg="white", activebackground="#174a72",
             activeforeground="white", relief="flat",
             font=("Arial", 11, "bold"), padx=14, pady=7,
             cursor="hand2", bd=0,
         ).pack(side="left", padx=(6, 2), pady=6)
 
-        # ── Separator ─────────────────────────────────────────────────────
-        tk.Frame(frame, width=1, bg="#444").pack(
-            side="left", fill="y", pady=6)
+        tk.Frame(frame, width=1, bg="#444").pack(side="left", fill="y", pady=6)
 
-        # ── Copia button ──────────────────────────────────────────────────
         tk.Button(
             frame,
             text="⎘  Copia",
-            command=self._do_copy,
+            command=lambda: self._finish(cut=False),
             bg="#1f6a3a", fg="white", activebackground="#175530",
             activeforeground="white", relief="flat",
             font=("Arial", 11, "bold"), padx=14, pady=7,
             cursor="hand2", bd=0,
         ).pack(side="left", padx=(2, 2), pady=6)
 
-        # ── Separator ─────────────────────────────────────────────────────
-        tk.Frame(frame, width=1, bg="#444").pack(
-            side="left", fill="y", pady=6)
+        tk.Frame(frame, width=1, bg="#444").pack(side="left", fill="y", pady=6)
 
-        # ── Cancel button ─────────────────────────────────────────────────
         tk.Button(
             frame,
             text="✕",
@@ -409,46 +439,35 @@ class EditorCanvas(tk.Frame):
             cursor="hand2", bd=0,
         ).pack(side="left", padx=(2, 6), pady=6)
 
-        # Place panel just below the bottom-right corner of the selection
-        x0, y0, x1, y1 = self._pending_sel
-        panel_cx = int(x0 * self._zoom)          # left-align with selection
-        panel_cy = int(y1 * self._zoom) + 6      # just below selection
-
+        # Just below the outline's bounding box, left-aligned with it.
+        xs = [p[0] for p in self._pending_pts]
+        ys = [p[1] for p in self._pending_pts]
         self._choice_win = self._cv.create_window(
-            panel_cx, panel_cy, anchor="nw",
-            window=frame, tags="choice_panel")
+            int(min(xs) * self._zoom), int(max(ys) * self._zoom) + 6,
+            anchor="nw", window=frame, tags="choice_panel")
 
-    def _do_cut(self) -> None:
-        """User chose Ritaglia — erase source."""
-        sel = self._pending_sel
+    def _finish(self, *, cut: bool) -> None:
+        pts = self._pending_pts
         self._dismiss_choice()
-        if sel and self._state:
-            snip = self._state.snip(*sel)
-            if snip:
-                self._render_bg()
-                self._add_snip_item(snip)
-                self._on_change()
+        if pts:
+            # The drawer belongs to the engine, not to this page — the caller
+            # files the piece and refreshes the panel.
+            self._on_lasso(pts, cut)
 
-    def _do_copy(self) -> None:
-        """User chose Copia — keep source intact."""
-        sel = self._pending_sel
-        self._dismiss_choice()
-        if sel and self._state:
-            snip = self._state.copy(*sel)
-            if snip:
-                self._add_snip_item(snip)
-                self._on_change()
+    def _clear_lasso(self) -> None:
+        if self._lasso_item is not None:
+            self._cv.delete(self._lasso_item)
+            self._lasso_item = None
+        self._lasso_pts = []
 
     def _dismiss_choice(self) -> None:
-        """Remove choice panel and rubber-band (after a decision was made)."""
+        """Remove the choice panel and the outline (a decision was made)."""
         if self._choice_win is not None:
             self._cv.delete(self._choice_win)
             self._choice_win = None
-        if self._rb_item is not None:
-            self._cv.delete(self._rb_item)
-            self._rb_item = None
-        self._pending_sel = None
+        self._clear_lasso()
+        self._pending_pts = None
 
     def _cancel_choice(self) -> None:
-        """Remove choice panel and rubber-band without performing any action."""
+        """Remove the choice panel and the outline without doing anything."""
         self._dismiss_choice()

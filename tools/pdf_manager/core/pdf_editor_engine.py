@@ -1,13 +1,22 @@
 """
-PDF Editor Engine — raster-based visual editing, zero UI dependencies.
+PDF Editor Engine — raster-based visual collage editing, zero UI dependencies.
 
 Workflow:
-  1. PdfEditorEngine.open(path)  → renders each page via pymupdf at 150 DPI
-  2. engine.get_state(page_num)  → returns a PageState (lazy, on first access)
-  3. PageState.snip(x0,y0,x1,y1) → cuts region, fills with white, returns Snippet
-  4. PageState.insert_space(y, amount) → pushes content above/below
+  1. PdfEditorEngine.open(path)   → renders each page via pymupdf at 150 DPI
+  2. engine.get_state(page_num)   → returns a PageState (lazy, on first access)
+  3. engine.take_clip(page, pts)  → lifts a free-form region into the drawer
+  4. engine.place_clip(clip, …)   → drops a drawer clipping on ANY page
   5. Snippet.x / Snippet.y        → move freely (editor canvas updates these)
-  6. engine.export(output)        → composites all edits → new PDF
+  6. PageState.insert_space(y, n) → pushes content above/below
+  7. engine.export(output)        → composites all edits → new PDF
+
+The drawer (engine.clips) is the reason clippings do not belong to a page:
+cut something out of page 3, turn to page 17, drop it there. A clipping stays
+in the drawer after being placed, so it can be reused as often as wanted.
+
+Clippings are RGBA and transparent outside the outline the user drew, so a
+free-form shape does not paint the white corners of its bounding box over
+whatever sits underneath.
 
 All coordinates are in page-pixel space (at DPI=150).
 The canvas layer is responsible for zoom conversion.
@@ -15,9 +24,8 @@ The canvas layer is responsible for zoom conversion.
 
 from __future__ import annotations
 
-import copy
 import io
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -27,10 +35,32 @@ from PIL import Image, ImageDraw
 # ── Primitives ─────────────────────────────────────────────────────────────────
 
 @dataclass
-class Snippet:
-    """A movable image block extracted from a page."""
+class Clip:
+    """A free-form cutting held in the drawer, reusable on any page.
+
+    The image is RGBA and transparent everywhere outside the outline the user
+    drew: a lasso is not a rectangle, so without an alpha channel a clipping
+    would carry the white corners of its bounding box and paint over whatever
+    it is dropped onto.
+    """
     image: Image.Image
-    x:     int   # current position in page pixels
+    label: str
+    page:  int            # page it was taken from, 1-based, shown in the drawer
+
+    @property
+    def w(self) -> int: return self.image.width
+    @property
+    def h(self) -> int: return self.image.height
+
+    def clone(self) -> "Clip":
+        return Clip(image=self.image.copy(), label=self.label, page=self.page)
+
+
+@dataclass
+class Snippet:
+    """A Clip placed on a page at a position, free to be dragged around."""
+    image: Image.Image   # RGBA, like the Clip it came from
+    x:     int           # current position in page pixels
     y:     int
 
     @property
@@ -39,10 +69,32 @@ class Snippet:
     def h(self) -> int: return self.image.height
 
     def hit(self, px: int, py: int) -> bool:
-        return self.x <= px < self.x + self.w and self.y <= py < self.y + self.h
+        if not (self.x <= px < self.x + self.w
+                and self.y <= py < self.y + self.h):
+            return False
+        # A free-form clipping is a rectangular image with transparent corners.
+        # Testing the rectangle alone would let a click on empty space grab it,
+        # which feels broken as soon as two clippings overlap.
+        pixel = self.image.getpixel((px - self.x, py - self.y))
+        if isinstance(pixel, tuple) and len(pixel) >= 4:
+            return pixel[3] > 8
+        # Not RGBA (shouldn't happen, but a clipping without an alpha channel
+        # is simply opaque everywhere): fall back to the bounding box.
+        return True
 
     def clone(self) -> "Snippet":
         return Snippet(image=self.image.copy(), x=self.x, y=self.y)
+
+
+def _polygon_mask(size: tuple[int, int],
+                  points: list[tuple[int, int]],
+                  origin: tuple[int, int]) -> Image.Image:
+    """White (255) inside the outline, black outside, in the clipping's own
+    coordinates."""
+    mask = Image.new("L", size, 0)
+    ImageDraw.Draw(mask).polygon(
+        [(x - origin[0], y - origin[1]) for x, y in points], fill=255)
+    return mask
 
 
 # ── Page state ─────────────────────────────────────────────────────────────────
@@ -79,7 +131,10 @@ class PageState:
                 dx = px - snip.x
                 dy = py - snip.y
                 crop = crop.crop((dx, dy, crop.width, crop.height))
-            result.paste(crop, (px, py))
+            # The clipping is its own mask: only the pixels inside the outline
+            # the user drew are painted, so the transparent bounding-box
+            # corners leave whatever is underneath untouched.
+            result.paste(crop, (px, py), crop)
         return result
 
     def background(self) -> Image.Image:
@@ -88,70 +143,82 @@ class PageState:
 
     # ── Edit operations ───────────────────────────────────────────────────
 
-    def snip(self, x0: int, y0: int, x1: int, y1: int) -> Snippet | None:
+    #: Smallest outline worth cutting, in page pixels (either dimension).
+    MIN_CLIP_SIZE = 4
+
+    def lasso(self, points: list[tuple[int, int]], *,
+              cut: bool, label: str, page: int) -> Clip | None:
+        """Lift the free-form region enclosed by `points` off the page.
+
+        `points` are page coordinates, in the order the user drew them; the
+        outline is closed automatically. With `cut` the area is whitened on
+        the page (and on any clipping already lying under it); without it the
+        page is left untouched and the region is merely duplicated.
+
+        Returns the Clip, which the caller stores in the drawer. Returns None
+        when the outline is too small or degenerate to be worth anything.
         """
-        Crop [x0,y0 → x1,y1] from the current composed view,
-        erase that area (fill white) on _bg, return a new Snippet.
-        """
-        x0, x1 = sorted((x0, x1))
-        y0, y1 = sorted((y0, y1))
-        if x1 - x0 < 4 or y1 - y0 < 4:
+        if len(points) < 3:
             return None
 
-        self._push_undo()
+        pw, ph = self.size
+        pts = [(max(0, min(int(x), pw - 1)), max(0, min(int(y), ph - 1)))
+               for x, y in points]
 
-        # Crop from fully composed image so we capture existing snippets too
-        region = self.compose().crop((x0, y0, x1, y1))
-        snip   = Snippet(image=region.copy(), x=x0, y=y0)
-
-        # Erase source area on background
-        d = ImageDraw.Draw(self._bg)
-        d.rectangle([x0, y0, x1 - 1, y1 - 1], fill=(255, 255, 255))
-
-        # The crop came from the COMPOSED page, so any existing snippet inside
-        # the rectangle is now baked into the new one. Erasing only _bg left
-        # the old snippet in place as well, so its pixels existed twice and
-        # dragging the new snippet away revealed a copy left behind.
-        # Fully-covered snippets are dropped; partially-covered ones keep only
-        # the part outside the rectangle.
-        survivors: list[Snippet] = []
-        for old_snip in self.snippets:
-            ox0, oy0 = old_snip.x, old_snip.y
-            ox1, oy1 = ox0 + old_snip.w, oy0 + old_snip.h
-            if ox0 >= x0 and oy0 >= y0 and ox1 <= x1 and oy1 <= y1:
-                continue                                  # fully absorbed
-            if ox1 <= x0 or ox0 >= x1 or oy1 <= y0 or oy0 >= y1:
-                survivors.append(old_snip)                # no overlap
-                continue
-            # Partial overlap: whiten the absorbed region of the old snippet
-            # so the shared pixels live only in the new one.
-            ImageDraw.Draw(old_snip.image).rectangle(
-                [max(x0 - ox0, 0), max(y0 - oy0, 0),
-                 min(x1 - ox0, old_snip.w) - 1, min(y1 - oy0, old_snip.h) - 1],
-                fill=(255, 255, 255))
-            survivors.append(old_snip)
-        self.snippets = survivors
-        self.snippets.append(snip)
-
-        return snip
-
-    def copy(self, x0: int, y0: int, x1: int, y1: int) -> Snippet | None:
-        """
-        Duplicate [x0,y0 → x1,y1] without erasing the source.
-        Returns a new Snippet placed on top of the original area.
-        """
-        x0, x1 = sorted((x0, x1))
-        y0, y1 = sorted((y0, y1))
-        if x1 - x0 < 4 or y1 - y0 < 4:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = min(xs), max(xs) + 1
+        y0, y1 = min(ys), max(ys) + 1
+        if (x1 - x0) < self.MIN_CLIP_SIZE or (y1 - y0) < self.MIN_CLIP_SIZE:
             return None
 
-        self._push_undo()
+        mask   = _polygon_mask((x1 - x0, y1 - y0), pts, (x0, y0))
+        region = self.compose().crop((x0, y0, x1, y1)).convert("RGBA")
+        region.putalpha(mask)
+        clip = Clip(image=region, label=label, page=page)
 
-        region = self.compose().crop((x0, y0, x1, y1))
-        snip   = Snippet(image=region.copy(), x=x0, y=y0)
+        if cut:
+            self._push_undo()
+            self._erase(pts)
+        return clip
+
+    def place(self, clip: Clip, x: int, y: int) -> Snippet:
+        """Drop a clipping from the drawer onto this page at (x, y).
+
+        The page gets its own copy, so moving or cutting into it later never
+        changes what is still sitting in the drawer.
+        """
+        self._push_undo()
+        snip = Snippet(image=clip.image.copy(), x=int(x), y=int(y))
         self.snippets.append(snip)
-        # Source area is NOT erased — original stays visible underneath
         return snip
+
+    def remove_snippet(self, snip: Snippet) -> bool:
+        """Take a placed clipping back off the page."""
+        if snip in self.snippets:
+            self._push_undo()
+            self.snippets.remove(snip)
+            return True
+        return False
+
+    def _erase(self, pts: list[tuple[int, int]]) -> None:
+        """White out the outline on the background, and clear it from every
+        clipping already placed on the page.
+
+        Both are needed: the region was cropped from the COMPOSED page, so
+        whatever a placed clipping contributed there now lives in the new
+        Clip as well. Erasing only the background would leave those pixels in
+        two places at once, and dragging the new clipping away would reveal
+        the copy left behind.
+        """
+        ImageDraw.Draw(self._bg).polygon(pts, fill=(255, 255, 255))
+        for snip in self.snippets:
+            local = [(x - snip.x, y - snip.y) for x, y in pts]
+            hole  = Image.new("L", snip.image.size, 0)
+            ImageDraw.Draw(hole).polygon(local, fill=255)
+            alpha = snip.image.getchannel("A")
+            alpha.paste(0, mask=hole)     # transparent wherever the lasso cut
+            snip.image.putalpha(alpha)
 
     def insert_space(self, y: int, amount: int) -> None:
         """
@@ -229,6 +296,12 @@ class PdfEditorEngine:
         self._doc    = None
         self._states: list[PageState | None] = []
         self._path:   Path | None = None
+        #: The drawer. Clippings live on the document, not on the page they
+        #: were cut from — that is the whole point: take from page 3, drop on
+        #: page 17. They stay here after being placed, so one clipping can be
+        #: reused as many times as wanted until it is deleted.
+        self.clips:   list[Clip] = []
+        self._seq     = 0
 
     # ── Open / close ──────────────────────────────────────────────────────
 
@@ -240,7 +313,36 @@ class PdfEditorEngine:
         self._path   = path
         self._doc    = fitz.open(str(path))
         self._states = [None] * len(self._doc)
+        # A drawer full of pieces of the previous document would be confusing
+        # and would silently keep its pages in memory.
+        self.clips.clear()
+        self._seq = 0
         return len(self._doc)
+
+    # ── Drawer ────────────────────────────────────────────────────────────
+
+    def take_clip(self, page_num: int, points: list[tuple[int, int]], *,
+                  cut: bool = True) -> Clip | None:
+        """Lasso a region on `page_num` and file it in the drawer."""
+        self._seq += 1
+        clip = self.get_state(page_num).lasso(
+            points, cut=cut, label=f"Ritaglio {self._seq}", page=page_num + 1)
+        if clip is None:
+            self._seq -= 1
+            return None
+        self.clips.append(clip)
+        return clip
+
+    def place_clip(self, clip: Clip, page_num: int, x: int, y: int) -> Snippet:
+        """Drop a drawer clipping onto any page. It stays in the drawer."""
+        return self.get_state(page_num).place(clip, x, y)
+
+    def discard_clip(self, clip: Clip) -> bool:
+        """Throw a clipping away. Copies already placed on pages are kept."""
+        if clip in self.clips:
+            self.clips.remove(clip)
+            return True
+        return False
 
     def close(self):
         if self._doc:

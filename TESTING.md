@@ -114,18 +114,25 @@ acquistato. Verifiche mirate:
 |----|------|-------|------------------|:----:|
 | P0 | Avvio rapido | Apri la finestra "Gestione PDF" | Si apre rapidamente: solo la scheda "Modifica" viene costruita subito, le altre 6 vengono costruite al primo click (nessun ritardo percepibile nel cambio scheda) | ☐ |
 
-### 3a. Modifica (editor visuale — richiede pymupdf)
+### 3a. Modifica — collage (richiede pymupdf)
 
 | ID | Test | Passi | Risultato atteso | Esito |
 |----|------|-------|------------------|:----:|
-| P1 | Apri PDF | "Apri PDF" e scegliere un file | Pagina renderizzata su canvas (⏭️ se manca pymupdf → messaggio chiaro) | ☐ |
+| P1 | Apri PDF | "Apri PDF" e scegliere un file | Pagina renderizzata a sinistra, cassetto vuoto a destra (⏭️ se manca pymupdf → messaggio chiaro) | ☐ |
 | P2 | Navigazione | Frecce ◀ ▶ e tasti PgUp/PgDn | Cambia pagina, label "n / tot" aggiornata | ☐ |
 | P3 | Zoom | Menu zoom 50–200% | Render riscalato | ☐ |
-| P4 | Ritaglia (snip) | Modalità ✂, disegnare rettangolo | Blocco ritagliato/spostabile | ☐ |
-| P5 | Sposta (drag) | Modalità ✥, trascinare blocco | Blocco si muove | ☐ |
-| P6 | Spazio (space) | Modalità ↕, trascinare su/giù | Aggiunge/rimuove spazio bianco | ☐ |
-| P7 | **Annulla (Ctrl+Z)** | Fare una modifica, premere Ctrl+Z | Modifica annullata (verifica fix bind_all: **nessun crash all'avvio**) | ☐ |
-| P8 | Salva (Ctrl+S) | Salvare il PDF modificato | File `_modificato.pdf` corretto | ☐ |
+| P4 | **Ritaglio a mano libera** | Strumento ✎, tenere premuto e disegnare una forma irregolare (non un rettangolo), poi "Taglia" | Il pezzo compare nel cassetto a destra con la **forma che hai disegnato**; sulla pagina resta il bianco | ☐ |
+| P5 | **Trasparenza** | Mettere quel ritaglio sopra un'area scritta di un'altra pagina | Si vede il testo sotto **intorno** alla forma: nessun rettangolo bianco attorno al ritaglio | ☐ |
+| P6 | **Copia senza tagliare** | Disegnare un'area e scegliere "Copia" | Il pezzo va nel cassetto ma la pagina **resta intatta** | ☐ |
+| P7 | **Incolla su un'altra pagina** | Cliccare un ritaglio nel cassetto, cambiare pagina, cliccare sulla pagina | Il ritaglio viene messo lì, centrato sul punto cliccato | ☐ |
+| P8 | **Riuso** | Cliccare lo stesso ritaglio e incollarlo di nuovo altrove | Resta nel cassetto e si può incollare quante volte si vuole | ☐ |
+| P9 | Sposta | Strumento ✥, trascinare un ritaglio già messo | Si muove; cliccando su un angolo **trasparente** non lo si afferra | ☐ |
+| P10 | Elimina dal cassetto | Premere ✕ su una scheda del cassetto | Sparisce dal cassetto; le copie **già messe sulle pagine restano** | ☐ |
+| P11 | Spazio (↕) | Modalità ↕, trascinare su/giù | Aggiunge/rimuove spazio bianco | ☐ |
+| P12 | **Annulla (Ctrl+Z)** | Fare una modifica, premere Ctrl+Z | Modifica annullata (verifica fix bind_all: **nessun crash all'avvio**) | ☐ |
+| P13 | Salva (Ctrl+S) | Salvare il PDF modificato | File `_modificato.pdf` con tutti i ritagli al loro posto su tutte le pagine | ☐ |
+| P14 | **Nuovo PDF svuota il cassetto** | Con ritagli nel cassetto, aprire un altro PDF | Il cassetto si svuota (non offre pezzi del documento precedente) | ☐ |
+| P15 | Divisore regolabile | Trascinare la barra fra pagina e cassetto | Si può allargare/stringere il cassetto | ☐ |
 
 ### 3b. Altre schede
 
