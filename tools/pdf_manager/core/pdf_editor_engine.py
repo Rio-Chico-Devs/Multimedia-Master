@@ -281,6 +281,46 @@ def _shift_image(img: Image.Image, y: int, amount: int) -> Image.Image:
     return out
 
 
+# ── Page selection ─────────────────────────────────────────────────────────────
+
+def parse_page_ranges(spec: str, total: int) -> tuple[list[int], list[str]]:
+    """Turn "1-3, 7, 10-12" into 0-based page indices.
+
+    Returns (pages, errors). Pages are sorted and de-duplicated: a selection
+    is about WHICH pages to work on, not about reordering them, and "5,1"
+    silently producing a reordered document would be a surprise.
+
+    Entries are validated rather than clamped into nothing — "9-3", "0" and
+    "80-90" on a 10-page file are reported, not quietly turned into an empty
+    selection. An end past the last page is still clamped, so "1-999" keeps
+    meaning "to the end".
+    """
+    pages: set[int] = set()
+    errors: list[str] = []
+
+    for raw in spec.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                first, last = int(a), int(b)
+            else:
+                first = last = int(part)
+        except ValueError:
+            errors.append(f"«{part}» non è un numero o un intervallo")
+            continue
+
+        if first < 1 or last < first or first > total:
+            errors.append(f"«{part}» non è valido per un PDF di {total} pagine")
+            continue
+
+        pages.update(range(first - 1, min(last, total)))
+
+    return sorted(pages), errors
+
+
 # ── Engine ─────────────────────────────────────────────────────────────────────
 
 class PdfEditorEngine:
@@ -296,6 +336,11 @@ class PdfEditorEngine:
         self._doc    = None
         self._states: list[PageState | None] = []
         self._path:   Path | None = None
+        #: Source page index for each editor page. The editor can be pointed
+        #: at a subset of a long document (see select_pages), so "page 2 of
+        #: the editor" and "page 2 of the file" are not the same thing, and
+        #: everything the user sees must quote the original number.
+        self._pages:  list[int] = []
         #: The drawer. Clippings live on the document, not on the page they
         #: were cut from — that is the whole point: take from page 3, drop on
         #: page 17. They stay here after being placed, so one clipping can be
@@ -306,18 +351,49 @@ class PdfEditorEngine:
     # ── Open / close ──────────────────────────────────────────────────────
 
     def open(self, path: Path) -> int:
-        """Open a PDF file. Returns the page count."""
+        """Open a PDF file. Returns the page count (all pages)."""
         import fitz  # pymupdf
         if self._doc:
             self._doc.close()
         self._path   = path
         self._doc    = fitz.open(str(path))
-        self._states = [None] * len(self._doc)
+        self._pages  = list(range(len(self._doc)))
+        self._states = [None] * len(self._pages)
         # A drawer full of pieces of the previous document would be confusing
         # and would silently keep its pages in memory.
         self.clips.clear()
         self._seq = 0
-        return len(self._doc)
+        return len(self._pages)
+
+    def select_pages(self, pages: list[int]) -> int:
+        """Restrict the editor to `pages` (0-based indices into the file).
+
+        Everything already done is discarded, so this is only meant to be
+        called right after open(), before the user has edited anything.
+        Returns how many pages the editor now holds.
+        """
+        if self._doc is None:
+            return 0
+        total  = len(self._doc)
+        chosen = sorted({p for p in pages if 0 <= p < total})
+        if not chosen:
+            return len(self._pages)        # refuse to end up with nothing
+        self._pages  = chosen
+        self._states = [None] * len(chosen)
+        self.clips.clear()
+        self._seq = 0
+        return len(self._pages)
+
+    def source_page(self, page_num: int) -> int:
+        """The 1-based page number in the ORIGINAL file, for display."""
+        if 0 <= page_num < len(self._pages):
+            return self._pages[page_num] + 1
+        return page_num + 1
+
+    @property
+    def total_pages(self) -> int:
+        """Pages in the file, regardless of how many are open."""
+        return len(self._doc) if self._doc else 0
 
     # ── Drawer ────────────────────────────────────────────────────────────
 
@@ -325,8 +401,11 @@ class PdfEditorEngine:
                   cut: bool = True) -> Clip | None:
         """Lasso a region on `page_num` and file it in the drawer."""
         self._seq += 1
+        # Quote the page number from the FILE, not the editor's own index:
+        # with a subset open, "pag. 2" would otherwise point at the wrong one.
         clip = self.get_state(page_num).lasso(
-            points, cut=cut, label=f"Ritaglio {self._seq}", page=page_num + 1)
+            points, cut=cut, label=f"Ritaglio {self._seq}",
+            page=self.source_page(page_num))
         if clip is None:
             self._seq -= 1
             return None
@@ -358,9 +437,11 @@ class PdfEditorEngine:
         return self._states[page_num]
 
     def _render_page(self, page_num: int) -> Image.Image:
+        """Render editor page `page_num` — which may be any page of the file,
+        since the editor can be pointed at a subset (see select_pages)."""
         import fitz
         mat = fitz.Matrix(self.DPI / 72, self.DPI / 72)
-        pix = self._doc[page_num].get_pixmap(matrix=mat, alpha=False)
+        pix = self._doc[self._pages[page_num]].get_pixmap(matrix=mat, alpha=False)
         return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
     # ── Export ────────────────────────────────────────────────────────────
@@ -374,7 +455,10 @@ class PdfEditorEngine:
         from reportlab.pdfgen import canvas as rl_canvas
         from reportlab.lib.utils import ImageReader
 
-        n = len(self._doc) if self._doc else 0
+        # Only the pages the editor actually holds: opening a subset and
+        # then saving the whole document back would not be what anyone who
+        # picked three pages out of two hundred is asking for.
+        n = self.page_count
         c = rl_canvas.Canvas(str(output))
 
         for i in range(n):
@@ -398,4 +482,5 @@ class PdfEditorEngine:
 
     @property
     def page_count(self) -> int:
-        return len(self._doc) if self._doc else 0
+        """Pages currently open in the editor (not necessarily the whole file)."""
+        return len(self._pages)

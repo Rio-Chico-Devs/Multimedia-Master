@@ -39,6 +39,7 @@ import customtkinter as ctk
 from common.depmsg import pip_hint
 from .editor_canvas import EditorCanvas
 from .clip_drawer   import ClipDrawer
+from .page_picker   import PagePicker
 from .widgets       import StatusBar, adaptive_wraplength
 from core.pdf_editor_engine import PdfEditorEngine
 
@@ -113,7 +114,7 @@ class EditTab(ctk.CTkFrame):
                                         command=self._prev_page)
         self._btn_prev.pack(side="left", padx=(8, 2))
 
-        self._page_lbl = ctk.CTkLabel(bar, text="—", width=60,
+        self._page_lbl = ctk.CTkLabel(bar, text="—", width=130,
                                        font=ctk.CTkFont(size=12))
         self._page_lbl.pack(side="left", padx=2)
 
@@ -278,23 +279,45 @@ class EditTab(ctk.CTkFrame):
 
         threading.Thread(target=self._worker_open, daemon=True).start()
 
+    #: Past this many pages, ask which ones to open instead of loading the
+    #: lot. Below it the question would be pure friction.
+    ASK_PAGES_OVER = 5
+
     def _worker_open(self):
         try:
             n = self._engine.open(self._pdf_path)
-            self._page_num = 0
-            self.after(0, self._load_current_page)
-            # open() empties the drawer — the panel has to follow, or it would
-            # still offer pieces of the previous document.
-            self.after(0, lambda: self._drawer.refresh(self._engine.clips))
-            self.after(0, self._set_mode, "lasso")
-            self.after(0, self._set_controls_state, True)
-            self.after(0, self._status.ok,
-                       f"Aperto: {self._pdf_path.name}  ({n} pagine)")
+            # open() only parses the file — pages are rendered lazily — so it
+            # is cheap to open everything first and narrow down afterwards.
+            self.after(0, self._after_open, n)
         except ImportError:
             self.after(0, self._status.err,
                        f"pymupdf non disponibile — {pip_hint('pymupdf')}")
         except Exception as exc:
             self.after(0, self._status.err, str(exc))
+
+    def _after_open(self, n: int) -> None:
+        """Runs on the main thread: a modal dialog cannot be opened anywhere else."""
+        if n > self.ASK_PAGES_OVER:
+            chosen = PagePicker.ask(self, n)
+            if chosen is None:
+                # Cancelled — leave the editor exactly as it was rather than
+                # half-loading a document the user decided against.
+                self._status.info("Apertura annullata.")
+                return
+            n = self._engine.select_pages(chosen)
+
+        self._page_num = 0
+        self._load_current_page()
+        # open()/select_pages() empty the drawer — the panel has to follow, or
+        # it would still offer pieces of the previous document.
+        self._drawer.refresh(self._engine.clips)
+        self._set_mode("lasso")
+        self._set_controls_state(True)
+
+        total = self._engine.total_pages
+        extra = f" di {total}" if n != total else ""
+        self._status.ok(
+            f"Aperto: {self._pdf_path.name}  ({n} pagine{extra})")
 
     # ── Page navigation ────────────────────────────────────────────────────
 
@@ -303,8 +326,13 @@ class EditTab(ctk.CTkFrame):
         zoom  = self._parse_zoom()
         self._editor.load_state(state, zoom=zoom)
         total = self._engine.page_count
-        self._page_lbl.configure(
-            text=f"{self._page_num + 1} / {total}")
+        src   = self._engine.source_page(self._page_num)
+        # With a subset open, "2 / 3" alone hides WHICH page of the file this
+        # is; the original number is what the user recognises.
+        label = f"{self._page_num + 1} / {total}"
+        if total != self._engine.total_pages:
+            label += f"  (pag. {src})"
+        self._page_lbl.configure(text=label)
 
     def _prev_page(self):
         if self._page_num > 0:

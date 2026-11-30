@@ -133,6 +133,15 @@ acquistato. Verifiche mirate:
 | P13 | Salva (Ctrl+S) | Salvare il PDF modificato | File `_modificato.pdf` con tutti i ritagli al loro posto su tutte le pagine | ☐ |
 | P14 | **Nuovo PDF svuota il cassetto** | Con ritagli nel cassetto, aprire un altro PDF | Il cassetto si svuota (non offre pezzi del documento precedente) | ☐ |
 | P15 | Divisore regolabile | Trascinare la barra fra pagina e cassetto | Si può allargare/stringere il cassetto | ☐ |
+| P16 | **PDF corto: nessuna domanda** | Aprire un PDF di 5 pagine o meno | Si apre direttamente, nessuna finestra di scelta | ☐ |
+| P17 | **PDF lungo: scelta pagine** | Aprire un PDF di più di 5 pagine | Compare "Quali pagine aprire?" con proposta `1-5` e il totale | ☐ |
+| P18 | Validazione dal vivo | Digitare `3-1`, poi `0`, poi `9999`, poi `1-3, 8` | I primi tre mostrano l'errore in rosso e "Apri" è disabilitato; l'ultimo dice "4 pagine selezionate" in verde | ☐ |
+| P19 | Errore parziale | Digitare `1-2, pippo` | Segnala `pippo` ma "Apri" resta attivo e apre comunque le pagine 1-2 | ☐ |
+| P20 | **Tutte** | Premere "Tutte (N)" | Apre l'intero documento | ☐ |
+| P21 | **Annulla** | Premere Annulla nella finestra di scelta | Nessun PDF caricato, i pulsanti restano disabilitati, stato "Apertura annullata" | ☐ |
+| P22 | **Numero di pagina originale** | Aprire solo `10-12` e guardare la barra in alto | Mostra `1 / 3  (pag. 10)` — così sai sempre quale pagina del file stai vedendo | ☐ |
+| P23 | **Etichetta ritaglio** | Con `10-12` aperte, ritagliare qualcosa dalla seconda | La scheda nel cassetto dice `pag. 11`, non `pag. 2` | ☐ |
+| P24 | **Salva solo le pagine aperte** | Aprire `10-12` di un PDF di 50, modificare, salvare | Il file salvato contiene **3 pagine**, non 50 | ☐ |
 
 ### 3b. Altre schede
 
