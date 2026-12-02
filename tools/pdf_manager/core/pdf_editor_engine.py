@@ -32,6 +32,19 @@ from typing import Callable
 from PIL import Image, ImageDraw
 
 
+#: Files the editor opens as pictures rather than as documents. The editor
+#: works on pixels either way — a PDF page is turned into one the moment it is
+#: opened — so a photograph or a scan is the same job as a page, and refusing
+#: it would be an arbitrary limit. Multi-frame files (TIFF, GIF) open as
+#: several pages.
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".jpe", ".bmp", ".gif",
+                  ".tif", ".tiff", ".webp", ".ppm", ".pgm"}
+
+
+def is_image(path: Path) -> bool:
+    return path.suffix.lower() in IMAGE_SUFFIXES
+
+
 # ── Primitives ─────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -313,7 +326,7 @@ def parse_page_ranges(spec: str, total: int) -> tuple[list[int], list[str]]:
             continue
 
         if first < 1 or last < first or first > total:
-            errors.append(f"«{part}» non è valido per un PDF di {total} pagine")
+            errors.append(f"«{part}» non è valido per un file di {total} pagine")
             continue
 
         pages.update(range(first - 1, min(last, total)))
@@ -334,6 +347,11 @@ class PdfEditorEngine:
 
     def __init__(self):
         self._doc    = None
+        #: Set instead of _doc when the source is a picture. Kept open and
+        #: seeked rather than decoded up front, so a 200-frame TIFF costs no
+        #: more to open than a one-page PNG.
+        self._img:    Image.Image | None = None
+        self._frames  = 0
         self._states: list[PageState | None] = []
         self._path:   Path | None = None
         #: Source page index for each editor page. The editor can be pointed
@@ -351,13 +369,22 @@ class PdfEditorEngine:
     # ── Open / close ──────────────────────────────────────────────────────
 
     def open(self, path: Path) -> int:
-        """Open a PDF file. Returns the page count (all pages)."""
-        import fitz  # pymupdf
-        if self._doc:
-            self._doc.close()
-        self._path   = path
-        self._doc    = fitz.open(str(path))
-        self._pages  = list(range(len(self._doc)))
+        """Open a PDF or an image file. Returns the page count (all pages)."""
+        self.close()
+        self._path = path
+
+        if is_image(path):
+            # Deliberately NOT through pymupdf, which can open images but
+            # treats their pixels as points and hands back a copy resampled
+            # to 150 DPI — a picture blown up by half and blurred for no
+            # reason. Its own pixels are the best version of it there is.
+            self._img    = Image.open(path)
+            self._frames = getattr(self._img, "n_frames", 1)
+        else:
+            import fitz  # pymupdf
+            self._doc = fitz.open(str(path))
+
+        self._pages  = list(range(self._source_count))
         self._states = [None] * len(self._pages)
         # A drawer full of pieces of the previous document would be confusing
         # and would silently keep its pages in memory.
@@ -372,9 +399,9 @@ class PdfEditorEngine:
         called right after open(), before the user has edited anything.
         Returns how many pages the editor now holds.
         """
-        if self._doc is None:
+        total  = self._source_count
+        if not total:
             return 0
-        total  = len(self._doc)
         chosen = sorted({p for p in pages if 0 <= p < total})
         if not chosen:
             return len(self._pages)        # refuse to end up with nothing
@@ -391,9 +418,16 @@ class PdfEditorEngine:
         return page_num + 1
 
     @property
+    def _source_count(self) -> int:
+        """Pages (or frames) the opened file holds."""
+        if self._img is not None:
+            return self._frames
+        return len(self._doc) if self._doc else 0
+
+    @property
     def total_pages(self) -> int:
         """Pages in the file, regardless of how many are open."""
-        return len(self._doc) if self._doc else 0
+        return self._source_count
 
     # ── Drawer ────────────────────────────────────────────────────────────
 
@@ -427,6 +461,10 @@ class PdfEditorEngine:
         if self._doc:
             self._doc.close()
             self._doc = None
+        if self._img is not None:
+            self._img.close()
+            self._img = None
+        self._frames = 0
 
     # ── Page access ───────────────────────────────────────────────────────
 
@@ -439,6 +477,13 @@ class PdfEditorEngine:
     def _render_page(self, page_num: int) -> Image.Image:
         """Render editor page `page_num` — which may be any page of the file,
         since the editor can be pointed at a subset (see select_pages)."""
+        if self._img is not None:
+            self._img.seek(self._pages[page_num])
+            # convert() copies, which matters: everything downstream draws on
+            # the page it is handed, and that must not be the decoder's own
+            # frame buffer, which the next seek() overwrites.
+            return self._img.convert("RGB")
+
         import fitz
         mat = fitz.Matrix(self.DPI / 72, self.DPI / 72)
         pix = self._doc[self._pages[page_num]].get_pixmap(matrix=mat, alpha=False)
@@ -446,12 +491,31 @@ class PdfEditorEngine:
 
     # ── Export ────────────────────────────────────────────────────────────
 
+    def _page_dpi(self, page_num: int) -> float:
+        """Pixels per inch of the composed page — what turns pixels back into
+        a physical size when writing a PDF."""
+        if self._img is None:
+            return float(self.DPI)              # our own render resolution
+        dpi = (self._img.info or {}).get("dpi")
+        if isinstance(dpi, (tuple, list)) and dpi:
+            try:
+                value = float(dpi[0])
+            except (TypeError, ValueError):
+                value = 0.0
+            if 20.0 <= value <= 2400.0:
+                return value
+        return 96.0            # what a picture with no opinion is shown at
+
     def export(self, output: Path,
                progress_cb: Callable[[float], None] | None = None) -> None:
         """
-        Compose all edits and write a new PDF.
-        Uses reportlab to assemble pages from composed PIL images.
+        Compose all edits and write the result — a PDF, or pictures if the
+        chosen file name is one.
         """
+        if is_image(output):
+            self._export_images(output, progress_cb)
+            return
+
         from reportlab.pdfgen import canvas as rl_canvas
         from reportlab.lib.utils import ImageReader
 
@@ -466,17 +530,49 @@ class PdfEditorEngine:
             img   = state.compose() if state else self._render_page(i)
             w, h  = img.size
 
-            c.setPageSize((w, h))
+            # A PDF is measured in points, not pixels. Writing the pixel count
+            # as the page size made every exported page come out 150/72 times
+            # too large — an A4 score printing at A2 — so convert through the
+            # resolution the page was rendered at.
+            dpi    = self._page_dpi(i)
+            pw, ph = w * 72.0 / dpi, h * 72.0 / dpi
+
+            c.setPageSize((pw, ph))
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=92)
             buf.seek(0)
-            c.drawImage(ImageReader(buf), 0, 0, w, h)
+            c.drawImage(ImageReader(buf), 0, 0, pw, ph)
             c.showPage()
 
             if progress_cb:
                 progress_cb((i + 1) / n)
 
         c.save()
+
+    def _export_images(self, output: Path,
+                       progress_cb: Callable[[float], None] | None = None
+                       ) -> list[Path]:
+        """Write each open page as its own picture, numbered if there is more
+        than one. Returns the files written."""
+        n     = self.page_count
+        wrote = []
+
+        for i in range(n):
+            state = self._states[i]
+            img   = state.compose() if state else self._render_page(i)
+
+            dest = (output if n == 1 else
+                    output.with_name(f"{output.stem}_{i + 1}{output.suffix}"))
+            if dest.suffix.lower() in (".jpg", ".jpeg", ".jpe"):
+                img.save(dest, quality=95)      # JPEG default (75) is visibly soft
+            else:
+                img.save(dest)
+            wrote.append(dest)
+
+            if progress_cb:
+                progress_cb((i + 1) / n)
+
+        return wrote
 
     # ── Properties ────────────────────────────────────────────────────────
 

@@ -43,14 +43,14 @@ class PagePicker(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", self._cancel)
 
         ctk.CTkLabel(
-            self, text=f"Questo PDF ha {total} pagine.",
+            self, text=f"Questo file ha {total} pagine.",
             font=ctk.CTkFont(size=15, weight="bold"),
         ).pack(pady=(20, 2), padx=28)
 
         ctk.CTkLabel(
             self,
             text="Scegli quali aprire nell'editor. Aprirne poche rende tutto\n"
-                 "più veloce — e il PDF che salverai conterrà solo queste.",
+                 "più veloce — e il file che salverai conterrà solo queste.",
             text_color="#999", font=ctk.CTkFont(size=11), justify="center",
         ).pack(pady=(0, 14), padx=28)
 

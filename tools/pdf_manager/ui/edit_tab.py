@@ -3,7 +3,7 @@ Edit Tab — visual PDF collage editor.
 
 Layout:
   ┌────────────────────────────────────────────────────────────┐
-  │  [Apri PDF]  pag ◀ 1/5 ▶  Zoom [▾]  [✎][✥][↕]  [↩]       │ ← toolbar
+  │  [Apri file] pag ◀ 1/5 ▶  Zoom [▾]  [✎][✥][↕]  [↩]       │ ← toolbar
   ├──────────────────────────────────────┬─────────────────────┤
   │                                      │  🗂 Cassetto        │
   │        EditorCanvas (scrollable)     │  ┌───────────────┐  │
@@ -11,7 +11,7 @@ Layout:
   │                                      │  ├───────────────┤  │
   │                                      │  │  Ritaglio 2   │  │
   ├──────────────────────────────────────┴─────────────────────┤
-  │  status bar                              [Salva PDF]       │ ← bottom bar
+  │  status bar                              [Salva]           │ ← bottom bar
   └────────────────────────────────────────────────────────────┘
 
 Modes:
@@ -41,7 +41,7 @@ from .editor_canvas import EditorCanvas
 from .clip_drawer   import ClipDrawer
 from .page_picker   import PagePicker
 from .widgets       import StatusBar, adaptive_wraplength
-from core.pdf_editor_engine import PdfEditorEngine
+from core.pdf_editor_engine import IMAGE_SUFFIXES, PdfEditorEngine, is_image
 
 
 # ── Mode button colours ───────────────────────────────────────────────────────
@@ -102,7 +102,7 @@ class EditTab(ctk.CTkFrame):
         adaptive_wraplength(legend_lbl, margin=24)
 
         # Open button
-        ctk.CTkButton(bar, text="📂  Apri PDF", width=110, height=30,
+        ctk.CTkButton(bar, text="📂  Apri file", width=110, height=30,
                       command=self._open_pdf).pack(side="left", padx=(8, 12))
 
         # Separator
@@ -257,7 +257,7 @@ class EditTab(ctk.CTkFrame):
         self._status.grid(row=0, column=0, sticky="ew")
 
         self._btn_save = ctk.CTkButton(
-            bot, text="💾  Salva PDF modificato",
+            bot, text="💾  Salva il risultato",
             width=180, height=36,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._save_pdf)
@@ -267,9 +267,13 @@ class EditTab(ctk.CTkFrame):
 
     def _open_pdf(self):
         from tkinter import filedialog
+        images = " ".join(f"*{s}" for s in sorted(IMAGE_SUFFIXES))
         path = filedialog.askopenfilename(
-            title="Apri PDF da modificare",
-            filetypes=[("PDF", "*.pdf"), ("Tutti i file", "*.*")],
+            title="Apri PDF o immagine da modificare",
+            filetypes=[("PDF e immagini", f"*.pdf {images}"),
+                       ("PDF", "*.pdf"),
+                       ("Immagini", images),
+                       ("Tutti i file", "*.*")],
         )
         if not path:
             return
@@ -316,8 +320,9 @@ class EditTab(ctk.CTkFrame):
 
         total = self._engine.total_pages
         extra = f" di {total}" if n != total else ""
+        unit  = "pagina" if n == 1 else "pagine"
         self._status.ok(
-            f"Aperto: {self._pdf_path.name}  ({n} pagine{extra})")
+            f"Aperto: {self._pdf_path.name}  ({n} {unit}{extra})")
 
     # ── Page navigation ────────────────────────────────────────────────────
 
@@ -389,12 +394,20 @@ class EditTab(ctk.CTkFrame):
         if not self._pdf_path:
             return
         from tkinter import filedialog
-        default = self._pdf_path.stem + "_modificato.pdf"
+        # Hand back what was handed in: a picture comes out a picture unless
+        # the user asks for a PDF, which the format list still allows.
+        src_ext = (self._pdf_path.suffix.lower()
+                   if is_image(self._pdf_path) else ".pdf")
+        kinds   = [("PDF", "*.pdf"), ("PNG", "*.png"),
+                   ("JPEG", "*.jpg"), ("TIFF", "*.tif")]
+        if src_ext != ".pdf":
+            kinds.sort(key=lambda k: k[1] != f"*{src_ext}")
+
         out_path = filedialog.asksaveasfilename(
-            title="Salva PDF modificato",
-            defaultextension=".pdf",
-            initialfile=default,
-            filetypes=[("PDF", "*.pdf")],
+            title="Salva il risultato",
+            defaultextension=src_ext,
+            initialfile=self._pdf_path.stem + "_modificato" + src_ext,
+            filetypes=kinds,
         )
         if not out_path:
             return
