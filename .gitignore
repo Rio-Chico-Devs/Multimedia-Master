@@ -12,3 +12,6 @@ __pycache__/
 /dist/
 *.spec.bak
 
+
+# Icon preview — regenerate with: python assets/generate_icon.py --preview
+/assets/icon_preview.png
